@@ -1,4 +1,3 @@
-
 name: Python CI Pipeline
 
 on:
@@ -15,13 +14,16 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
+
+  # -------------------------
+  # Job 1: Code Quality & Tests
+  # -------------------------
   ci:
-    name: Validate, Build and Publish
+    name: Validate Python Code
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 20
 
     steps:
       - name: Checkout repository
@@ -58,79 +60,120 @@ jobs:
       - name: Scan Python dependencies
         run: pip-audit -r requirements.txt
 
-      - name: Prepare image metadata
-        run: |
-          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
-          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
-          echo "TAG=$GITHUB_SHA" >> "$GITHUB_ENV"
+
+  # -------------------------
+  # Job 2: Container Tests
+  # -------------------------
+  container-test:
+    name: Test ${{ matrix.platform }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - linux/amd64
+          - linux/arm64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
 
       - name: Setup QEMU
-        run: |
-          docker run --privileged --rm \
-            tonistiigi/binfmt --install arm64
+        uses: docker/setup-qemu-action@v3
 
       - name: Setup Docker Buildx
-        run: |
-          docker buildx create --name ci-builder \
-            --driver docker-container --use
-          docker buildx inspect --bootstrap
+        uses: docker/setup-buildx-action@v3
 
-      - name: Build AMD64 image
-        run: |
-          docker buildx build --platform linux/amd64 \
-            --tag "$IMAGE:$TAG-amd64" --load .
+      - name: Build container image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          load: true
+          tags: python-backend:test
 
-      - name: Build ARM64 image
+      - name: Test container
         run: |
-          docker buildx build --platform linux/arm64 \
-            --tag "$IMAGE:$TAG-arm64" --load .
-
-      - name: Test container images
-        run: |
-          docker run --rm --platform linux/amd64 \
-            "$IMAGE:$TAG-amd64" \
+          docker run --rm \
+            --platform "${{ matrix.platform }}" \
+            python-backend:test \
             python -c "from app.main import app"
 
-          docker run --rm --platform linux/arm64 \
-            "$IMAGE:$TAG-arm64" \
-            python -c "from app.main import app"
+
+  # -------------------------
+  # Job 3: Publish Multi-Arch
+  # -------------------------
+  publish:
+    name: Publish Multi-Platform Image
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    needs:
+      - ci
+      - container-test
+
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' ||
+       github.event_name == 'workflow_dispatch')
+
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Setup QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Prepare image name
+        id: image
+        run: |
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "name=$IMAGE" >> "$GITHUB_OUTPUT"
 
       - name: Login to GHCR
-        if: >-
-          github.ref == 'refs/heads/main' &&
-          (github.event_name == 'push' ||
-           github.event_name == 'workflow_dispatch')
-        env:
-          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          echo "$REGISTRY_TOKEN" | docker login ghcr.io \
-            --username "$GITHUB_ACTOR" --password-stdin
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Push architecture-specific images
-        if: >-
-          github.ref == 'refs/heads/main' &&
-          (github.event_name == 'push' ||
-           github.event_name == 'workflow_dispatch')
-        run: |
-          docker push "$IMAGE:$TAG-amd64"
-          docker push "$IMAGE:$TAG-arm64"
-
-      - name: Publish multi-platform image
-        if: >-
-          github.ref == 'refs/heads/main' &&
-          (github.event_name == 'push' ||
-           github.event_name == 'workflow_dispatch')
-        run: |
-          docker buildx imagetools create \
-            --tag "$IMAGE:$TAG" --tag "$IMAGE:latest" \
-            "$IMAGE:$TAG-amd64" "$IMAGE:$TAG-arm64"
+      - name: Build and push multi-platform image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ steps.image.outputs.name }}:${{ github.sha }}
+            ${{ steps.image.outputs.name }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
 
       - name: Verify published manifest
-        if: >-
-          github.ref == 'refs/heads/main' &&
-          (github.event_name == 'push' ||
-           github.event_name == 'workflow_dispatch')
-        run: docker buildx imagetools inspect "$IMAGE:$TAG"
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+        run: |
+          docker buildx imagetools inspect "$IMAGE:$GITHUB_SHA"
+
+          docker buildx imagetools inspect --raw "$IMAGE:$GITHUB_SHA" |
+            jq -e '
+              [
+                .manifests[]
+                | select(.platform.os == "linux")
+                | .platform.architecture
+              ]
+              | unique
+              | sort == ["amd64", "arm64"]
+            '
 
       - name: Cleanup registry credentials
         if: always()
